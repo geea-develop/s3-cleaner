@@ -1,7 +1,9 @@
 .env
+.local/
 *.db
 results.json
 venv
+.venv
 __pycache__
 .pytest_cache
 .vscode
@@ -17,6 +19,7 @@ __pycache__
 *.egg-info
 dist
 build
+graphify-out/
 *.egg
 *.pyc
 *.pyo
@@ -28,3 +31,4 @@ build
 *.o
 *.obj
 *.exe
+.codegraph
