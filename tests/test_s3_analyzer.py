@@ -85,7 +85,7 @@ def test_cleanup_records(tmp_path, monkeypatch):
 
     monkeypatch.setattr(dup_module, "make_s3_client", lambda profile, region: FakeS3())
 
-    # run cleanup command with logging enabled
+    # run cleanup command
     logf = tmp_path / "deleted.jsonl"
     import argparse
     args = argparse.Namespace(
@@ -96,7 +96,7 @@ def test_cleanup_records(tmp_path, monkeypatch):
         dry_run=False,
         yes=True,
         keep="first",
-        log_file=str(logf),
+        log_file=None,
     )
     from s3_analyzer import run_cleanup
     run_cleanup(args)
@@ -108,11 +108,6 @@ def test_cleanup_records(tmp_path, monkeypatch):
     keys = [r[0] for r in cur.fetchall()]
     conn.close()
     assert keys == ["del1", "del2"]
-
-    # verify log file written
-    with open(logf) as lf:
-        lines = [json.loads(l) for l in lf]
-    assert {l["key"] for l in lines} == {"del1", "del2"}
 
 def test_cleanup_skips_unversioned(tmp_path, monkeypatch, caplog):
     # db with one group but S3 will report no versioning

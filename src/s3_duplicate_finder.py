@@ -95,6 +95,9 @@ def list_objects(
                 stats["list_calls"] += 1
             contents = page.get("Contents", [])
             logging.debug("Listed page %d for bucket %s, returned %d objects", page_idx, bucket, len(contents))
+            if page_idx % 5 == 0 or page_idx == 1:
+                total_so_far = stats.get("listed_objects", 0) if stats else 0
+                logging.info("  listing %s — page %d, %d objects so far", bucket, page_idx, total_so_far)
             for obj in contents:
                 size = obj["Size"]
                 # threshold values are interpreted in kilobytes (KB) rather than
@@ -165,23 +168,35 @@ def sample_hash(s3, bucket: str, key: str, size: int, sample_bytes: int, stats: 
     return m.hexdigest()
 
 
-def full_hash(s3, bucket: str, key: str, stats: dict | None = None) -> str:
+LARGE_FILE_THRESHOLD = int(os.getenv("S3_LARGE_FILE_MB", "5")) * 1024 * 1024
+
+
+def full_hash(s3, bucket: str, key: str, stats: dict | None = None, size: int | None = None) -> str:
     m = hashlib.sha256()
-    logging.debug("Starting full hash for %s/%s", bucket, key)
     resp = s3.get_object(Bucket=bucket, Key=key)
     stream = resp["Body"]
     if stats is not None:
         stats.setdefault("get_calls", 0)
         stats.setdefault("bytes_read", 0)
         stats["get_calls"] += 1
+    bytes_hashed = 0
+    show_progress = size and size >= LARGE_FILE_THRESHOLD
+    if show_progress:
+        logging.info("  hashing large file %s (%.1f MB)...", key, size / 1e6)
     while True:
         chunk = stream.read(CHUNK_SIZE)
         if not chunk:
             break
         m.update(chunk)
+        bytes_hashed += len(chunk)
         if stats is not None:
             stats["bytes_read"] += len(chunk)
-    logging.debug("Completed full hash for %s/%s", bucket, key)
+        if show_progress and bytes_hashed % (50 * 1024 * 1024) < CHUNK_SIZE:
+            logging.info("  hashing %s — %d/%d MB (%.0f%%)",
+                         key, bytes_hashed // (1024*1024), size // (1024*1024),
+                         100 * bytes_hashed / size)
+    if show_progress:
+        logging.info("  hashing %s — done", key)
     return m.hexdigest()
 
 
@@ -220,13 +235,13 @@ def find_duplicates_for_bucket(
         # groups where etag provided and multiple share same etag -> duplicates
         for k, g in etag_map.items():
             if k is not None and len(g) > 1:
-                duplicate_groups.append([o["Key"] for o in g])
+                duplicate_groups.append([{"key": o["Key"], "size": o["Size"]} for o in g])
             elif len(g) > 1:
                 ambiguous_groups.append(g)
 
     # If dry-run is requested, skip GET/sample/full hashing and return ambiguous groups separately
     if dry_run:
-        ambiguous_key_groups = [[o["Key"] for o in g] for g in ambiguous_groups]
+        ambiguous_key_groups = [[{"key": o["Key"], "size": o["Size"]} for o in g] for g in ambiguous_groups]
         return {"duplicates": duplicate_groups, "ambiguous": ambiguous_key_groups}
 
     # For ambiguous groups, compute sample hash
@@ -267,7 +282,7 @@ def find_duplicates_for_bucket(
             pbar2 = None
         for g in further_ambiguous:
             for o in g:
-                futures[ex.submit(full_hash, s3, bucket, o["Key"], stats)] = o
+                futures[ex.submit(full_hash, s3, bucket, o["Key"], stats, o["Size"])] = o
         full_map: Dict[str, List[dict]] = {}
         for fut in as_completed(futures):
             o = futures[fut]
@@ -280,7 +295,7 @@ def find_duplicates_for_bucket(
 
     for h, g in full_map.items():
         if len(g) > 1:
-            duplicate_groups.append([o["Key"] for o in g])
+            duplicate_groups.append([{"key": o["Key"], "size": o["Size"]} for o in g])
 
     return {"duplicates": duplicate_groups, "ambiguous": []}
 
@@ -328,7 +343,7 @@ def main():
             min_kb=args.min_kb,
         )
         if groups:
-            result[bucket] = [[k for _, k in grp] for grp in groups]
+            result[bucket] = [[item["key"] for item in grp] for grp in groups.get("duplicates", [])]
 
     # emit results to stdout as JSON; consuming tools (e.g. a DB helper)
     print(json.dumps(result, indent=2))

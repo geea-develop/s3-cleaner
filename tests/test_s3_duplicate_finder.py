@@ -113,7 +113,7 @@ def test_find_duplicates_for_bucket_simple(monkeypatch):
     res = find_duplicates_for_bucket(s3, "bucket", None, 2)
     duplicates = res.get("duplicates", [])
     assert len(duplicates) == 1
-    assert set(duplicates[0]) == {"file1.txt", "file2.txt"}
+    assert {item["key"] for item in duplicates[0]} == {"file1.txt", "file2.txt"}
     assert res.get("ambiguous") == []
 
 
@@ -140,7 +140,7 @@ def test_find_duplicates_for_bucket_multipart_etag(monkeypatch):
     res = find_duplicates_for_bucket(s3, "bucket", None, 2)
     duplicates = res.get("duplicates", [])
     assert len(duplicates) == 1
-    assert set(duplicates[0]) == {"big1.bin", "big2.bin"}
+    assert {item["key"] for item in duplicates[0]} == {"big1.bin", "big2.bin"}
 
 
 def test_find_duplicates_for_bucket_dry_run_ambiguous(monkeypatch):
@@ -166,7 +166,7 @@ def test_find_duplicates_for_bucket_dry_run_ambiguous(monkeypatch):
     
     ambiguous = res.get("ambiguous", [])
     assert len(ambiguous) == 1
-    assert set(ambiguous[0]) == {"big1.bin", "big2.bin"}
+    assert {item["key"] for item in ambiguous[0]} == {"big1.bin", "big2.bin"}
 
 def test_find_duplicates_for_bucket_thresholds_in_kb(monkeypatch):
     objects = {
@@ -195,7 +195,7 @@ def test_find_duplicates_for_bucket_thresholds_in_kb(monkeypatch):
     )
     duplicates_3mb = res_3mb.get("duplicates", [])
     assert len(duplicates_3mb) == 2
-    all_keys = [k for group in duplicates_3mb for k in group]
+    all_keys = [item["key"] for group in duplicates_3mb for item in group]
     assert "giant1.bin" not in all_keys
     assert "giant2.bin" not in all_keys
     
@@ -211,7 +211,7 @@ def test_find_duplicates_for_bucket_thresholds_in_kb(monkeypatch):
     )
     duplicates_1mb = res_1mb.get("duplicates", [])
     assert len(duplicates_1mb) == 1
-    assert set(duplicates_1mb[0]) == {"small1.txt", "small2.txt"}
+    assert {item["key"] for item in duplicates_1mb[0]} == {"small1.txt", "small2.txt"}
 
 
 def test_cli_no_output_arg(monkeypatch, capsys):
@@ -233,7 +233,7 @@ def test_cli_prints_json(monkeypatch, capsys):
         def list_buckets(self):
             return {"Buckets": [{"Name": "b"}]}
     monkeypatch.setattr("s3_duplicate_finder.make_s3_client", lambda p, r: DummyS3())
-    monkeypatch.setattr("s3_duplicate_finder.find_duplicates_for_bucket", lambda s3, b, pre, con, **kw: [[{"Key": "k", "Size": 1}]] )
+    monkeypatch.setattr("s3_duplicate_finder.find_duplicates_for_bucket", lambda s3, b, pre, con, **kw: {"duplicates": [[{"key": "k", "size": 1}]], "ambiguous": []})
     import sys
     monkeypatch.setattr(sys, "argv", ["s3_duplicate_finder.py", "--buckets", "b"])
     from s3_duplicate_finder import main

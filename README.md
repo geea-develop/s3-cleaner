@@ -1,147 +1,96 @@
 ## S3 Cleaner
 
-This utility helps you find and manage duplicate objects in Amazon S3 buckets:
+Find and manage duplicate objects in Amazon S3 buckets. Includes a CLI scanner and a Streamlit dashboard.
 
-- **Scan buckets** and detect duplicate objects.
-- **Optionally clean up duplicates** (keep one, delete the rest) while logging every deletion.
-- **Optionally restore** deleted objects later using S3 versioning.
-- **Optionally report** basic statistics about what was cleaned up.
-
-### Configuration
-
-- **.env file**: create a `.env` file in this directory (or set environment variables).
-- **Supported environment variables**:
-  - `AWS_PROFILE` or `AWS_DEFAULT_PROFILE` — AWS CLI profile name to use.
-  - `AWS_REGION` or `AWS_DEFAULT_REGION` — AWS region to use.
-
-Install requirements (includes `pytest` for unit tests):
+### Setup
 
 ```bash
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
 ```
 
-### 1. Scan buckets and store duplicate groups
+Copy `.env.example` to `.env` and configure your AWS profile/region.
 
-You can run the low-level scanner directly; it prints JSON to stdout so
-other tools (like the sqlite helper) can ingest the output:
+### Architecture
+
+```
+src/
+├── s3_analyzer.py          # CLI orchestrator
+├── s3_duplicate_finder.py  # Core duplicate detection (hash-based)
+├── scan_store.py           # Per-scan DB management
+└── app.py                  # Streamlit dashboard
+.local/
+├── scans.db                # Scan registry
+└── scan_NNN.db             # Per-scan data (groups, objects, progress)
+```
+
+Each scan gets its own SQLite database for isolation. Only one scan runs at a time; interrupted scans can be resumed with `--resume`.
+
+### CLI Usage
 
 ```bash
-python s3_duplicate_finder.py --buckets my-bucket-1 my-bucket-2 > results.json
-```
-Both the standalone scanner and the `s3_analyzer` helper accept optional
-size filters.  The arguments are specified in **kilobytes** (KB), so use
-`--max-kb 1024` to skip objects larger than 1 MB, for example.
+# Scan a bucket
+python src/s3_analyzer.py duplicates --db .local --buckets my-bucket
 
-Or use `s3_analyzer.py` to persist duplicates into SQLite:
+# Resume an interrupted scan
+python src/s3_analyzer.py duplicates --db .local --resume
+
+# Skip large files (e.g. drone videos)
+python src/s3_analyzer.py duplicates --db .local --buckets my-bucket --max-kb 102400
+
+# Cleanup duplicates (dry run)
+python src/s3_analyzer.py cleanup --db .local --bucket my-bucket --dry-run
+
+# Restore deleted objects via versioning
+python src/s3_analyzer.py restore --db .local --bucket my-bucket --dry-run
+```
+
+### Streamlit Dashboard
 
 ```bash
-python s3_analyzer.py duplicates --buckets my-bucket --db duplicates.db
+streamlit run src/app.py
 ```
 
-The database schema:
+Features: scan/resume from UI, live log streaming, snapshot selector, duplicate groups view, wasted space metrics.
 
-- **`buckets`**: bucket metadata.
-- **`groups`**: duplicate groups per bucket (`group_index`).
-- **`objects`**: individual S3 keys that belong to each group.
-- **`deletions`**: records of objects removed during cleanup (linked back to `objects` via `object_id`).
+### Environment Variables
 
-Helper commands:
+| Variable | Default | Description |
+|---|---|---|
+| `S3_BUCKETS` | — | Space-separated bucket list |
+| `S3_PROFILE` / `AWS_PROFILE` | — | AWS profile name |
+| `S3_REGION` / `AWS_DEFAULT_REGION` | — | AWS region |
+| `S3_MAX_KB` | unlimited | Skip files larger than this (KB) |
+| `S3_MIN_KB` | unlimited | Skip files smaller than this (KB) |
+| `S3_LARGE_FILE_MB` | `5` | Show hash progress for files ≥ this size |
+| `S3_CONCURRENCY` | `8` | Concurrent operations |
+| `S3_VERBOSE` | `false` | Verbose logging |
+
+### Size Filters
+
+Arguments are in kilobytes: `--max-kb 1024` = 1 MB, `--max-kb 102400` = 100 MB.
+
+Useful for skipping large video files that take minutes to hash over S3.
+
+### Debugging Stuck Processes
 
 ```bash
-python s3_analyzer.py db-init  --db duplicates.db
-python s3_analyzer.py db-list  --db duplicates.db --bucket my-bucket
+# See what a stuck Python process is doing (exact line + thread)
+sudo py-spy dump --pid <PID>
+
+# Live "top" view of Python threads
+sudo py-spy top --pid <PID>
+
+# General system/process monitor (TUI)
+btop
+
+# Web-based system monitor (http://localhost:61208)
+glances -w
 ```
 
-### 2. Optionally clean up duplicates (keep one, delete the rest)
-
-Once duplicates are stored in the database, you can delete redundant objects:
-
-- By default the **first** object in each group is kept; use `--keep last` to retain the last entry.
-- Every successful deletion is recorded in the `deletions` table, linked back to the original `objects` row via `object_id`.
-
-**Versioning check**
-
-- Before any destructive work, each bucket is checked to ensure **S3 versioning is enabled**.
-- If versioning is not enabled, the bucket is skipped and an error is logged.
-
-**Content verification**
-
-- The script always computes a full SHA‑256 hash of the object to keep and compares every candidate duplicate against it before deletion.
-- Any mismatch in content within a group is reported and skipped, so only true byte-identical duplicates are removed.
-
-**Cleanup examples:**
+### Tests
 
 ```bash
-# Dry run: show what would be deleted
-python s3_analyzer.py cleanup --db duplicates.db --bucket my-bucket --dry-run
-
-# Actually delete duplicates, auto-confirming all prompts
-python s3_analyzer.py cleanup --db duplicates.db --bucket my-bucket --yes
+python -m pytest tests/
 ```
-
-The `deletions` table records:
-
-- `bucket_id` — reference to `buckets`.
-- `object_id` — reference to `objects` (duplicate that was removed).
-- `key` — S3 object key.
-- `deleted_at` — timestamp when deletion was recorded.
-
-You can inspect the raw deletion history:
-
-```bash
-python s3_analyzer.py db-deletions --db duplicates.db --bucket my-bucket
-```
-
-### 3. Optionally restore deleted objects using S3 versioning
-
-As long as S3 bucket versioning is enabled, you can restore deleted objects by removing their **latest delete marker**. The `restore` command uses the `deletions` table as a source of truth:
-
-```bash
-# Preview what would be restored (no S3 changes)
-python s3_analyzer.py restore --db duplicates.db --bucket my-bucket --dry-run
-
-# Restore all deleted objects for a bucket
-python s3_analyzer.py restore --db duplicates.db --bucket my-bucket --yes
-
-# Restore everything ever recorded in the DB
-python s3_analyzer.py restore --db duplicates.db --yes
-```
-
-Behavior:
-
-- Reads all rows from `deletions` (optionally filtered by bucket).
-- Groups them by bucket/key and, for each key, removes the **latest delete marker** if present.
-- Respects `--dry-run` (print only) and `--yes` (skip confirmation for each key).
-
-### 4. Optionally create a cleanup report
-
-The `report` command summarizes what has been deleted so far:
-
-```bash
-# Report across all buckets
-python s3_analyzer.py report --db duplicates.db
-
-# Report for a single bucket
-python s3_analyzer.py report --db duplicates.db --bucket my-bucket
-```
-
-It prints:
-
-- **Total deleted objects recorded**.
-- **Deleted objects linked to groups** (those with a non-null `object_id`).
-- **Total groups with at least one deletion**.
-- **Deleted objects per group** (bucket + `group_index`).
-
-### Overriding profile/region on the scanner
-
-You can still override profile/region when running the raw duplicate scanner:
-
-```bash
-python s3_duplicate_finder.py --profile myprofile --region us-east-1
-```
-
-The scanner no longer exposes a `--sample-bytes` option; sampling is
-controlled internally by a fixed constant.
-

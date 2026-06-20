@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Dict, List
 
 from dotenv import load_dotenv
@@ -67,8 +68,10 @@ def init_db(path: str) -> Connection:
 
     Tables:
       buckets(id, name)
-      groups(id, bucket_id, group_index)
-      objects(id, group_id, key)
+      scans(id, started_at, finished_at, bucket_name, status)
+      groups(id, bucket_id, group_index, scan_id)
+      objects(id, group_id, key, size)
+      deletions(id, bucket_id, object_id, key, deleted_at)
     """
     conn = sqlite3.connect(path)
     cur = conn.cursor()
@@ -78,16 +81,25 @@ def init_db(path: str) -> Connection:
             id INTEGER PRIMARY KEY,
             name TEXT UNIQUE
         );
+        CREATE TABLE IF NOT EXISTS scans (
+            id INTEGER PRIMARY KEY,
+            started_at TEXT NOT NULL DEFAULT (datetime('now')),
+            finished_at TEXT,
+            bucket_name TEXT,
+            status TEXT DEFAULT 'running'
+        );
         CREATE TABLE IF NOT EXISTS groups (
             id INTEGER PRIMARY KEY,
             bucket_id INTEGER NOT NULL,
             group_index INTEGER NOT NULL,
+            scan_id INTEGER REFERENCES scans(id),
             FOREIGN KEY(bucket_id) REFERENCES buckets(id)
         );
         CREATE TABLE IF NOT EXISTS objects (
             id INTEGER PRIMARY KEY,
             group_id INTEGER NOT NULL,
             key TEXT NOT NULL,
+            size INTEGER,
             FOREIGN KEY(group_id) REFERENCES groups(id)
         );
         CREATE TABLE IF NOT EXISTS deletions (
@@ -101,12 +113,19 @@ def init_db(path: str) -> Connection:
         );
         """
     )
-    # lightweight migration for older databases: add object_id column if missing
+    # lightweight migrations for older databases
     cur.execute("PRAGMA table_info(deletions)")
     cols = [row[1] for row in cur.fetchall()]
     if "object_id" not in cols:
         cur.execute("ALTER TABLE deletions ADD COLUMN object_id INTEGER")
-        conn.commit()
+    cur.execute("PRAGMA table_info(objects)")
+    cols = [row[1] for row in cur.fetchall()]
+    if "size" not in cols:
+        cur.execute("ALTER TABLE objects ADD COLUMN size INTEGER")
+    cur.execute("PRAGMA table_info(groups)")
+    cols = [row[1] for row in cur.fetchall()]
+    if "scan_id" not in cols:
+        cur.execute("ALTER TABLE groups ADD COLUMN scan_id INTEGER REFERENCES scans(id)")
     conn.commit()
     return conn
 
@@ -119,32 +138,75 @@ def _insert_bucket(conn: Connection, name: str) -> int:
     return cur.fetchone()[0]
 
 
-def _insert_group(conn: Connection, bucket_id: int, idx: int) -> int:
+def _insert_group(conn: Connection, bucket_id: int, idx: int, scan_id: int | None = None) -> int:
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO groups (bucket_id, group_index) VALUES (?, ?)",
-        (bucket_id, idx),
+        "INSERT INTO groups (bucket_id, group_index, scan_id) VALUES (?, ?, ?)",
+        (bucket_id, idx, scan_id),
     )
     conn.commit()
     return cur.lastrowid
 
 
-def _insert_objects(conn: Connection, group_id: int, keys: list[str]) -> None:
+def _insert_objects(conn: Connection, group_id: int, keys: list[str], sizes: list[int | None] | None = None) -> None:
     cur = conn.cursor()
-    cur.executemany(
-        "INSERT INTO objects (group_id, key) VALUES (?, ?)",
-        [(group_id, k) for k in keys],
-    )
+    if sizes:
+        cur.executemany(
+            "INSERT INTO objects (group_id, key, size) VALUES (?, ?, ?)",
+            [(group_id, k, s) for k, s in zip(keys, sizes)],
+        )
+    else:
+        cur.executemany(
+            "INSERT INTO objects (group_id, key) VALUES (?, ?)",
+            [(group_id, k) for k in keys],
+        )
     conn.commit()
 
 
-def _insert_deletion(conn: Connection, bucket_id: int, key: str, object_id: int | None) -> None:
+def _insert_deletion(conn: Connection, bucket_id: int, key: str, object_id: int | None = None) -> None:
     cur = conn.cursor()
     cur.execute(
         "INSERT INTO deletions (bucket_id, object_id, key, deleted_at) VALUES (?, ?, ?, datetime('now'))",
         (bucket_id, object_id, key),
     )
     conn.commit()
+
+
+# ---------------------------------------------------------------------------
+
+def _get_running_scan(conn: Connection) -> int | None:
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM scans WHERE status = 'running' ORDER BY id DESC LIMIT 1")
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def _start_scan(conn: Connection, bucket_name: str | None = None) -> int:
+    # Enforce single running scan
+    existing = _get_running_scan(conn)
+    if existing:
+        raise RuntimeError(f"Scan #{existing} is already running. Resume it or cancel before starting a new one.")
+    cur = conn.cursor()
+    cur.execute("INSERT INTO scans (bucket_name) VALUES (?)", (bucket_name,))
+    conn.commit()
+    return cur.lastrowid
+
+
+def _finish_scan(conn: Connection, scan_id: int, status: str = "done") -> None:
+    cur = conn.cursor()
+    cur.execute("UPDATE scans SET finished_at = datetime('now'), status = ? WHERE id = ?", (status, scan_id))
+    conn.commit()
+
+
+def _get_scanned_buckets(conn: Connection, scan_id: int) -> set[str]:
+    """Return bucket names already processed in this scan (for resume)."""
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT DISTINCT b.name FROM groups g
+        JOIN buckets b ON g.bucket_id = b.id
+        WHERE g.scan_id = ?
+    """, (scan_id,))
+    return {row[0] for row in cur.fetchall()}
 
 
 # ---------------------------------------------------------------------------
@@ -163,44 +225,82 @@ def ensure_versioning_enabled(s3, bucket: str) -> None:
 
 
 def run_duplicates(args):
-    """Scan for duplicates, optionally persist to json or sqlite database."""
+    """Scan for duplicates using per-scan DB architecture."""
+    import scan_store as store
+    from pathlib import Path
+
     s3 = dup.make_s3_client(args.profile, args.region)
     buckets = args.buckets
     if not buckets:
         resp = s3.list_buckets()
         buckets = [b["Name"] for b in resp.get("Buckets", [])]
 
+    db_dir = Path(args.db)
+    db_dir.mkdir(parents=True, exist_ok=True)
+    registry = store.init_registry(db_dir)
+
+    # Resume or start new scan
+    resume = getattr(args, "resume", False)
+    scan_id = store.get_running_scan(registry) if resume else None
+    if scan_id:
+        scan_conn = store.init_scan_db(scan_id, db_dir)
+        already_done = store.get_completed_buckets(scan_conn)
+        logging.info("Resuming scan #%d (%d buckets already done)", scan_id, len(already_done))
+    else:
+        scan_id = store.start_scan(registry, ",".join(buckets) if buckets else None)
+        scan_conn = store.init_scan_db(scan_id, db_dir)
+        already_done = set()
+
     stats: Dict[str, int] = {}
-    db_conn = init_db(args.db)
-
     t0 = time.time()
-    for bucket in buckets:
-        logging.info("checking versioning for bucket %s", bucket)
-        try:
-            ensure_versioning_enabled(s3, bucket)
-        except Exception as exc:  # pragma: no cover - depends on actual s3
-            logging.error("skipping bucket %s: %s", bucket, exc)
-            continue
+    total_buckets = len(buckets)
+    try:
+        for bi, bucket in enumerate(buckets):
+            if bucket in already_done:
+                logging.info("[%d/%d] Skipping bucket %s (already scanned)", bi+1, total_buckets, bucket)
+                continue
 
-        logging.info("Scanning bucket %s", bucket)
-        r = dup.find_duplicates_for_bucket(
-            s3,
-            bucket,
-            args.prefix,
-            args.concurrency,
-            stats=stats,
-            dry_run=args.dry_run,
-            max_kb=args.max_kb,
-            min_kb=args.min_kb,
-        )
-        
-        if r.get("duplicates"):
-            bucket_id = _insert_bucket(db_conn, bucket)
-            for idx, grp in enumerate(r["duplicates"]):
-                grp_id = _insert_group(db_conn, bucket_id, idx)
-                _insert_objects(db_conn, grp_id, grp)
+            logging.info("[%d/%d] checking versioning for bucket %s", bi+1, total_buckets, bucket)
+            try:
+                ensure_versioning_enabled(s3, bucket)
+            except Exception as exc:
+                logging.error("[%d/%d] skipping bucket %s: %s", bi+1, total_buckets, bucket, exc)
+                continue
+
+            logging.info("[%d/%d] Scanning bucket %s", bi+1, total_buckets, bucket)
+            r = dup.find_duplicates_for_bucket(
+                s3,
+                bucket,
+                args.prefix,
+                args.concurrency,
+                stats=stats,
+                dry_run=args.dry_run,
+                max_kb=args.max_kb,
+                min_kb=args.min_kb,
+            )
+
+            if r.get("duplicates"):
+                bucket_id = store.insert_bucket(scan_conn, bucket)
+                for idx, grp in enumerate(r["duplicates"]):
+                    keys = [item["key"] if isinstance(item, dict) else item for item in grp]
+                    sizes = [item["size"] if isinstance(item, dict) else None for item in grp]
+                    grp_id = store.insert_group(scan_conn, bucket_id, idx)
+                    store.insert_objects(scan_conn, grp_id, keys, sizes)
+
+            dup_count = len(r.get("duplicates", []))
+            obj_count = stats.get("listed_objects", 0)
+            elapsed_so_far = time.time() - t0
+            logging.info("[%d/%d] ✓ %s done — %d objects listed, %d duplicate groups found (%.1fs elapsed)",
+                         bi+1, total_buckets, bucket, obj_count, dup_count, elapsed_so_far)
+            store.mark_bucket_done(scan_conn, bucket)
+    except (KeyboardInterrupt, Exception) as exc:
+        logging.warning("Scan #%d interrupted: %s. Resume with --resume.", scan_id, exc)
+        scan_conn.close()
+        raise
 
     elapsed = time.time() - t0
+    store.finish_scan(registry, scan_id)
+    scan_conn.close()
     cost = estimate_cost(stats)
 
     logging.info("Run finished in %.2fs", elapsed)
@@ -331,23 +431,51 @@ def report_stats(db_path: str, bucket: str | None = None) -> None:
 
 
 def run_cleanup(args) -> None:
-    # ensure schema includes deletions table (safe if already created)
-    conn = init_db(args.db)
+    # Resolve DB path: if --db is a directory, use latest completed scan DB
+    db_path = Path(args.db)
+    _use_registry = False
+    if db_path.is_dir():
+        import scan_store
+        reg = scan_store.init_registry(db_path)
+        row = reg.execute(
+            "SELECT id FROM scans WHERE status='done' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            row = reg.execute(
+                "SELECT id FROM scans WHERE status IN ('done','cancelled') ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            logging.error("No completed scans found in %s", db_path)
+            return
+        scan_db_path = db_path / f"scan_{row[0]:03d}.db"
+        conn = sqlite3.connect(str(scan_db_path))
+        del_conn = reg
+        _use_registry = True
+    else:
+        conn = init_db(str(db_path))
+        del_conn = conn
     cur = conn.cursor()
 
     # build a map of already deleted keys per bucket so reruns can skip them
-    del_q = (
-        "SELECT b.name, d.key "
-        "FROM deletions d "
-        "JOIN buckets b ON d.bucket_id = b.id"
-    )
-    del_params: list = []
-    if args.bucket:
-        del_q += " WHERE b.name = ?"
-        del_params.append(args.bucket)
-    cur.execute(del_q, del_params)
+    if _use_registry:
+        del_q = "SELECT bucket, key FROM deletions"
+        del_params: list = []
+        if args.bucket:
+            del_q += " WHERE bucket = ?"
+            del_params.append(args.bucket)
+    else:
+        del_q = (
+            "SELECT b.name, d.key "
+            "FROM deletions d "
+            "JOIN buckets b ON d.bucket_id = b.id"
+        )
+        del_params = []
+        if args.bucket:
+            del_q += " WHERE b.name = ?"
+            del_params.append(args.bucket)
+    del_cur = del_conn.execute(del_q, del_params)
     deleted_by_bucket: Dict[str, set[str]] = {}
-    for name, key in cur:
+    for name, key in del_cur:
         deleted_by_bucket.setdefault(name, set()).add(key)
 
     q = (
@@ -468,9 +596,16 @@ def run_cleanup(args) -> None:
                             continue
 
                     # record successful (or already-missing) deletion in database
-                    bucket_id = _insert_bucket(conn, bucket)
-                    obj_id = object_ids.get((bucket, grp_idx, key))
-                    _insert_deletion(conn, bucket_id, key, obj_id)
+                    if _use_registry:
+                        del_conn.execute(
+                            "INSERT INTO deletions (bucket, key) VALUES (?, ?)",
+                            (bucket, key),
+                        )
+                        del_conn.commit()
+                    else:
+                        bucket_id = _insert_bucket(del_conn, bucket)
+                        obj_id = object_ids.get((bucket, grp_idx, key))
+                        _insert_deletion(del_conn, bucket_id, key, obj_id)
         # end deletion loop
         # final check to confirm versioning is still enabled (should be a no-op)
         try:
@@ -577,6 +712,8 @@ def main():
     concurrency_def = int(os.getenv("S3_CONCURRENCY", os.getenv("CONCURRENCY", "8")))
     verbose_def = _env_bool("S3_VERBOSE", False)
     dry_run_def = _env_bool("S3_DRY_RUN", False)
+    max_kb_def = int(os.getenv("S3_MAX_KB")) if os.getenv("S3_MAX_KB") else None
+    min_kb_def = int(os.getenv("S3_MIN_KB")) if os.getenv("S3_MIN_KB") else None
 
     parser = argparse.ArgumentParser(prog="s3_analyzer", description="S3 analysis orchestration (KISS)")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -593,16 +730,17 @@ def main():
     dup_p.add_argument(
         "--max-kb",
         type=int,
-        default=None,
+        default=max_kb_def,
         help="Skip files larger than this threshold (kilobytes; 1024 = 1 MB).",
     )
     dup_p.add_argument(
         "--min-kb",
         type=int,
-        default=None,
+        default=min_kb_def,
         help="Skip files smaller than this threshold (kilobytes; 1024 = 1 MB).",
     )
-    dup_p.add_argument("--db", required=True, help="Path to sqlite database file where duplicates will be stored")
+    dup_p.add_argument("--db", required=True, help="Path to data directory for scan databases")
+    dup_p.add_argument("--resume", action="store_true", help="Resume a previously interrupted scan")
 
     # database manipulation subcommands
     db_p = sub.add_parser("db-init", help="Create/initialize sqlite database schema")
@@ -640,6 +778,11 @@ def main():
     args = parser.parse_args()
     level = logging.DEBUG if getattr(args, "verbose", False) else logging.INFO
     logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
+    # Suppress noisy third-party loggers even in verbose mode
+    logging.getLogger("boto3").setLevel(logging.WARNING)
+    logging.getLogger("botocore").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    logging.getLogger("s3transfer").setLevel(logging.WARNING)
 
     if args.cmd == "duplicates":
         run_duplicates(args)
